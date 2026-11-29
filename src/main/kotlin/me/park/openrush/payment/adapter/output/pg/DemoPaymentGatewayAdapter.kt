@@ -11,24 +11,24 @@ import me.park.openrush.payment.application.required.PaymentGatewayPort
 import org.springframework.stereotype.Component
 
 @Component
-class DemoPaymentGatewayAdapter(private val demoPgClient: DemoPgClient) : PaymentGatewayPort {
+class DemoPaymentGatewayAdapter(
+    private val demoPgClient: DemoPgClient,
+    private val demoPgResilience: DemoPgResilience,
+) : PaymentGatewayPort {
     override fun cancel(paymentCancellationCommand: PaymentCancellationCommand): CanceledPayment {
         require(paymentCancellationCommand.provider == "demo-pg" && paymentCancellationCommand.amount > 0)
         require(paymentCancellationCommand.amount <= paymentCancellationCommand.totalAmount)
         require(paymentCancellationCommand.expectedBalanceAmount in 0..(paymentCancellationCommand.totalAmount - paymentCancellationCommand.amount))
-        val paymentResponse = try {
-            demoPgClient.cancel(
-                paymentCancellationCommand.paymentKey,
-                paymentCancellationCommand.idempotencyKey,
-                DemoPgCancelRequest(cancelReason = paymentCancellationCommand.reason, cancelAmount = paymentCancellationCommand.amount),
-            )
-        } catch (exception: FeignException) {
-            if (exception.status() in 400..499 && exception.status() !in setOf(408, 409, 429)) {
-                throw PaymentGatewayRejectedException(exception)
+        return demoPgResilience.cancel {
+            val paymentResponse = post {
+                demoPgClient.cancel(
+                    paymentCancellationCommand.paymentKey,
+                    paymentCancellationCommand.idempotencyKey,
+                    DemoPgCancelRequest(cancelReason = paymentCancellationCommand.reason, cancelAmount = paymentCancellationCommand.amount),
+                )
             }
-            throw PaymentGatewayUnavailableException(exception)
+            verifyCancellation(paymentResponse, paymentCancellationCommand)
         }
-        return verifyCancellation(paymentResponse, paymentCancellationCommand)
     }
 
     private fun verifyCancellation(
@@ -64,8 +64,8 @@ class DemoPaymentGatewayAdapter(private val demoPgClient: DemoPgClient) : Paymen
         ) throw PaymentGatewayUnavailableException()
     }
 
-    override fun confirm(paymentApprovalCommand: PaymentApprovalCommand): ApprovedPayment {
-        val paymentResponse = try {
+    override fun confirm(paymentApprovalCommand: PaymentApprovalCommand): ApprovedPayment = demoPgResilience.confirm {
+        val paymentResponse = post {
             demoPgClient.confirm(
                 paymentApprovalCommand.idempotencyKey,
                 DemoPgConfirmRequest(
@@ -74,24 +74,28 @@ class DemoPaymentGatewayAdapter(private val demoPgClient: DemoPgClient) : Paymen
                     amount = paymentApprovalCommand.amount,
                 ),
             )
-        } catch (exception: FeignException) {
-            if (exception.status() in 400..499 && exception.status() !in setOf(408, 409, 429)) {
-                throw PaymentGatewayRejectedException(exception)
-            }
-            throw PaymentGatewayUnavailableException(exception)
         }
-        return verify(paymentResponse, paymentApprovalCommand)
+        verify(paymentResponse, paymentApprovalCommand)
     }
 
-    override fun findByOrder(paymentApprovalCommand: PaymentApprovalCommand): ApprovedPayment? {
+    override fun findByOrder(paymentApprovalCommand: PaymentApprovalCommand): ApprovedPayment? = demoPgResilience.findByOrder {
         val paymentResponse = try {
             demoPgClient.findByOrder(paymentApprovalCommand.orderNumber)
         } catch (_: FeignException.NotFound) {
-            return null
+            return@findByOrder null
         } catch (exception: FeignException) {
             throw PaymentGatewayUnavailableException(exception)
         }
-        return verify(paymentResponse, paymentApprovalCommand)
+        verify(paymentResponse, paymentApprovalCommand)
+    }
+
+    private fun post(call: () -> DemoPgPaymentResponse): DemoPgPaymentResponse = try {
+        call()
+    } catch (exception: FeignException) {
+        if (exception.status() in 400..499 && exception.status() !in setOf(408, 409, 429)) {
+            throw PaymentGatewayRejectedException(exception)
+        }
+        throw PaymentGatewayUnavailableException(exception)
     }
 
     private fun verify(paymentResponse: DemoPgPaymentResponse, paymentApprovalCommand: PaymentApprovalCommand): ApprovedPayment {

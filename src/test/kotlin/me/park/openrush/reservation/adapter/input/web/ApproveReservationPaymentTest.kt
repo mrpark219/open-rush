@@ -1,5 +1,6 @@
 package me.park.openrush.reservation.adapter.input.web
 
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry
 import jakarta.servlet.ServletException
 import me.park.openrush.reservation.application.ReservationApprovalRecoveryTransactions
 import me.park.openrush.reservation.application.provided.ProcessReservationRefundJobsUseCase
@@ -74,8 +75,12 @@ class ApproveReservationPaymentTest {
             String::class.java
         )!!
 
+    @Autowired
+    private lateinit var pgCircuitBreakers: CircuitBreakerRegistry
+
     @BeforeEach
     fun setUp() {
+        pgCircuitBreakers.allCircuitBreakers.forEach { it.reset() }
         demoPgStubServer.reset()
         mockMvc = MockMvcBuilders.standaloneSetup(reservationPaymentController).setControllerAdvice(globalExceptionHandler).build()
         val concertFixture = ConcertFixture(jdbcTemplate)
@@ -207,7 +212,7 @@ class ApproveReservationPaymentTest {
     fun `최초 조회 장애가 있으면 중복 승인을 시도하지 않고 확인 대기한다`() {
         demoPgStubServer.respond = { it.reply(503, "{}") }
         confirm().andExpect(status().isAccepted)
-        assertEquals(listOf("GET"), demoPgStubServer.requests.map { it.method })
+        assertEquals(listOf("GET", "GET"), demoPgStubServer.requests.map { it.method })
     }
 
     @Test
@@ -268,6 +273,15 @@ class ApproveReservationPaymentTest {
         assertTrue(approved.get())
         expire()
 
+        val lookupCircuit = pgCircuitBreakers.circuitBreaker("demo-pg-lookup")
+        lookupCircuit.transitionToOpenState()
+        demoPgStubServer.requests.clear()
+        makeRecoveryDue()
+        recoverReservationPaymentApprovalsUseCase.recoverDueApprovals()
+        assertEquals("PENDING", recoveryStatus())
+        assertTrue(demoPgStubServer.requests.isEmpty())
+
+        lookupCircuit.transitionToHalfOpenState()
         demoPgStubServer.respond = { exchange ->
             assertEquals("GET", exchange.requestMethod)
             assertEquals("/v1/payments/orders/$orderId", exchange.requestURI.path)
@@ -324,7 +338,7 @@ class ApproveReservationPaymentTest {
         recoverReservationPaymentApprovalsUseCase.recoverDueApprovals()
         assertEquals("NOT_FOUND", recoveryStatus())
         recoverReservationPaymentApprovalsUseCase.recoverDueApprovals()
-        assertEquals(listOf("GET", "GET", "GET"), demoPgStubServer.requests.map { it.method })
+        assertEquals(listOf("GET", "GET", "GET", "GET"), demoPgStubServer.requests.map { it.method })
         assertEquals(0, count("APPROVED"))
     }
 
@@ -407,7 +421,7 @@ class ApproveReservationPaymentTest {
         expire()
         demoPgStubServer.respond = { it.reply(200, done()) }
         confirm().andExpect(status().isOk).andExpect(jsonPath("$.status").value("REFUND_REQUIRED"))
-        assertEquals(listOf("GET", "GET", "POST"), demoPgStubServer.requests.map { it.method })
+        assertEquals(listOf("GET", "GET", "GET", "POST"), demoPgStubServer.requests.map { it.method })
     }
 
     @Test
@@ -417,7 +431,7 @@ class ApproveReservationPaymentTest {
         expire()
         demoPgStubServer.respond = { it.reply(404, "{}") }
         confirm().andExpect(status().isAccepted)
-        assertEquals(listOf("GET", "GET"), demoPgStubServer.requests.map { it.method })
+        assertEquals(listOf("GET", "GET", "GET"), demoPgStubServer.requests.map { it.method })
         assertEquals(0, count("APPROVED"))
     }
 

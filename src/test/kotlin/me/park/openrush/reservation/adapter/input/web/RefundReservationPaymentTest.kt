@@ -1,5 +1,6 @@
 package me.park.openrush.reservation.adapter.input.web
 
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry
 import jakarta.servlet.ServletException
 import me.park.openrush.support.database.DatabaseIntegrationTest
 import me.park.openrush.support.fixture.ConcertFixture
@@ -71,8 +72,12 @@ class RefundReservationPaymentTest {
             String::class.java
         )!!
 
+    @Autowired
+    private lateinit var pgCircuitBreakers: CircuitBreakerRegistry
+
     @BeforeEach
     fun setUp() {
+        pgCircuitBreakers.allCircuitBreakers.forEach { it.reset() }
         demoPgStubServer.reset()
         mockMvc = MockMvcBuilders.standaloneSetup(reservationPaymentController).setControllerAdvice(globalExceptionHandler).build()
         val concertFixture = ConcertFixture(jdbcTemplate)

@@ -5,12 +5,21 @@ import me.park.openrush.payment.application.provided.PaymentCancellationCommand
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.`when`
+import java.time.Duration
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 class DemoPaymentGatewayAdapterTest {
     private val demoPgClient = mock(DemoPgClient::class.java)
-    private val paymentGateway = DemoPaymentGatewayAdapter(demoPgClient)
+    private val resilienceConfiguration = DemoPgResilienceConfiguration()
+    private val paymentGateway = DemoPaymentGatewayAdapter(
+        demoPgClient,
+        DemoPgResilience(
+            resilienceConfiguration.demoPgCircuitBreakers(Duration.ofSeconds(10), Duration.ofMillis(500)),
+            resilienceConfiguration.demoPgBulkheads(8, 8),
+            resilienceConfiguration.demoPgRetries(),
+        ),
+    )
     private val paymentCancellationCommand = PaymentCancellationCommand(
         provider = "demo-pg",
         orderNumber = "ORDER-TEST",

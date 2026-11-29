@@ -69,3 +69,6 @@ management:
 payment:
   demo-pg:
     base-url: ${PAYMENT_DEMO_PG_BASE_URL:http://127.0.0.1:8082}
+    resilience:
+      open-duration: 10s
+      slow-call-duration: 500ms

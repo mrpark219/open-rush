@@ -1,5 +1,6 @@
 package me.park.openrush.reservation.adapter.input.web
 
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry
 import jakarta.servlet.ServletException
 import me.park.openrush.support.database.DatabaseIntegrationTest
 import me.park.openrush.support.fixture.ConcertFixture
@@ -62,8 +63,12 @@ class CancelReservationTest {
             String::class.java
         )!!
 
+    @Autowired
+    private lateinit var pgCircuitBreakers: CircuitBreakerRegistry
+
     @BeforeEach
     fun setUp() {
+        pgCircuitBreakers.allCircuitBreakers.forEach { it.reset() }
         demoPgStubServer.reset()
         mockMvc = MockMvcBuilders.standaloneSetup(reservationPaymentController, reservationController).setControllerAdvice(globalExceptionHandler).build()
         val concertFixture = ConcertFixture(jdbcTemplate)
@@ -105,8 +110,10 @@ class CancelReservationTest {
     }
 
     @Test
-    fun `PG 장애에도 취소와 반환은 유지하고 스케줄러가 환불만 재시도한다`() {
+    fun `취소 서킷이 열려도 자원 반환은 유지하고 스케줄러가 환불만 재시도한다`() {
         demoPgStubServer.respond = { it.reply(503, "{}") }
+        val cancelCircuit = pgCircuitBreakers.circuitBreaker("demo-pg-cancel")
+        cancelCircuit.transitionToOpenState()
         cancel().andExpect(status().isOk).andExpect(jsonPath("$.refundStatus").value("PENDING"))
         assertEquals("CANCELLED", reservationStatus())
         assertEquals("AVAILABLE", seatStatus())
@@ -114,12 +121,17 @@ class CancelReservationTest {
         assertEquals(0, count("CANCELED"))
         assertEquals("PENDING", refundJobStatus())
         val refundJobId = jdbcTemplate.queryForObject("SELECT id FROM reservation_refund_jobs", Long::class.java)
-        val firstRequest = demoPgStubServer.requests.single()
-        demoPgStubServer.respond = { it.reply(200, canceled()) }
         processReservationRefundJobsUseCase.processDueRefunds()
         cancel().andExpect(status().isOk).andExpect(jsonPath("$.refundStatus").value("PENDING"))
-        assertEquals(1, demoPgStubServer.requests.size)
+        assertTrue(demoPgStubServer.requests.isEmpty())
 
+        cancelCircuit.transitionToHalfOpenState()
+        makeRefundDue()
+        processReservationRefundJobsUseCase.processDueRefunds()
+        val firstRequest = demoPgStubServer.requests.single()
+        assertEquals("PENDING", refundJobStatus())
+
+        demoPgStubServer.respond = { it.reply(200, canceled()) }
         makeRefundDue()
         processReservationRefundJobsUseCase.processDueRefunds()
         cancel().andExpect(status().isOk).andExpect(jsonPath("$.refundStatus").value("REFUNDED"))
