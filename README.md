@@ -92,7 +92,7 @@ Lettuce를 사용하는 `StringRedisTemplate`으로 접근하며, Lua에서 검�
 docker compose -f docker-compose.sentinel.yml up -d --wait
 ```
 
-독립적인 `open-rush-sentinel` Compose 프로젝트로 Redis 3개(primary 1개와 replica 2개), Sentinel 3개, PostgreSQL과 앱 2개를 실행합니다. 앱 주소는 `http://127.0.0.1:18201`, `http://127.0.0.1:18202`입니다. `http/reservation-queue.http`의 `baseUrl`을 변경해 요청할 수 있습니다. 이 환경의 DB는 개발 DB와 별개이며 데이터는 자동으로 생성하지 않습니다. 예약 요청에는 이 DB에 준비한 공연과 좌석 ID를 사용해야 합니다.
+독립적인 `open-rush-sentinel` Compose 프로젝트로 Redis 3개(primary 1개와 replica 2개), Sentinel 3개, PostgreSQL과 앱 2개를 실행합니다. 앱 주소는 `http://127.0.0.1:18201`, `http://127.0.0.1:18202`입니다. `http/reservation.http`의 `baseUrl`을 변경해 요청할 수 있습니다. 이 환경의 DB는 개발 DB와 별개이며 데이터는 자동으로 생성하지 않습니다. 예약 요청에는 이 DB에 준비한 공연과 좌석 ID를 사용해야 합니다.
 
 `application-redis-sentinel.yaml`에서 master 이름 `open-rush`와 Sentinel 세 주소를 지정하며, `REDIS_SENTINEL_MASTER`, `REDIS_SENTINEL_NODES`로 변경할 수 있습니다. 앱은 고정된 Redis 주소 대신 Sentinel에서 현재 primary를 찾아 연결합니다. 대기열은 primary에서 읽고 쓰며 Lettuce가 연결 변경을 처리합니다. Sentinel이 반환하는 내부 호스트 이름에 접근할 수 있도록 앱도 동일한 Docker 네트워크에서 실행합니다. 이 프로필의 기본 주소를 호스트에서 `bootRun`할 때 그대로 사용할 수는 없습니다.
 
@@ -165,7 +165,7 @@ python3 benchmarks/run-sentinel.py --keep
 
 ### 예약 결제 승인 API
 
-`POST /reservations/{reservationId}/confirm`은 `userId`, `attemptNumber`(UUID), `paymentKey`를 받습니다. 금액은 저장된 예약 금액을 사용합니다. 같은 예약과 결제 시도에는 같은 `paymentKey`를 사용해야 하며, 다른 키로 재요청하면 `409 PAYMENT_CONFLICT`를 반환합니다. 요청 예시는 [reservation-payment.http](http/reservation-payment.http)에 있습니다.
+`POST /reservations/{reservationId}/confirm`은 `userId`, `attemptNumber`(UUID), `paymentKey`를 받습니다. 금액은 저장된 예약 금액을 사용합니다. 같은 예약과 결제 시도에는 같은 `paymentKey`를 사용해야 하며, 다른 키로 재요청하면 `409 PAYMENT_CONFLICT`를 반환합니다. 요청 예시는 [reservation.http](http/reservation.http)에 있습니다.
 
 준비 이력을 커밋한 뒤 DB 트랜잭션 밖에서 PG 주문을 조회하고, 아직 승인되지 않았고 예약이 유효하면 승인합니다. 승인 응답은 `DONE`, 주문 ID, 결제 키를 검증하며 금액과 통화 불일치는 환불 필요로 기록합니다. 결과 저장과 예약 확정은 하나의 새 트랜잭션으로 처리합니다. 예약 확정 실패로 환불이 필요하면 내부 환불 유스케이스를 이어서 호출합니다. 승인과 환불이 완료된 동일 요청은 PG 호출 없이 저장된 결과를 반환합니다.
 

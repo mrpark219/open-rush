@@ -1,0 +1,78 @@
+@baseUrl = http://127.0.0.1:8080
+@userId = 1001
+@performanceId = 1
+@seatId = 1
+@attemptNumber = 8c514efc-142b-4ec3-96df-c041287f1769
+
+# 대기열과 Demo PG를 켠 뒤 요청을 하나씩 실행합니다. 6A와 6B는 예약 상태에 맞게 선택합니다.
+
+### 1. 대기표 발급
+POST {{baseUrl}}/reservation-queue
+Content-Type: application/json
+
+{
+  "userId": {{userId}}
+}
+
+> {%
+    if (response.status === 200) {
+        client.global.set("queueTicketId", response.body.ticketId);
+    }
+%}
+
+### 2. 입장 상태 조회
+# ADMITTED가 되면 3번을 실행합니다.
+GET {{baseUrl}}/reservation-queue/{{queueTicketId}}
+
+### 3. 예약 생성 및 좌석 선점
+# DB의 예매 가능한 회차와 AVAILABLE 좌석 ID를 사용합니다.
+POST {{baseUrl}}/reservations
+Content-Type: application/json
+X-Queue-Ticket: {{queueTicketId}}
+
+{
+  "userId": {{userId}},
+  "performanceId": {{performanceId}},
+  "seatIds": [{{seatId}}]
+}
+
+> {%
+    if (response.status === 201) {
+        client.global.set("reservationId", response.body.reservationId);
+    }
+%}
+
+### 4. 예약 상세 조회
+# 선점 직후에는 HELD, 5번 실행 후에는 CONFIRMED를 확인합니다.
+GET {{baseUrl}}/reservations/{{reservationId}}?userId={{userId}}
+
+### 5. 결제 승인 및 예약 확정
+# 이미 만든 HELD 예약을 확정하려면 이 요청의 {{reservationId}} 두 곳을 실제 ID로 바꿉니다.
+# 202 PENDING이면 같은 attemptNumber와 paymentKey로 다시 요청합니다.
+POST {{baseUrl}}/reservations/{{reservationId}}/confirm
+Content-Type: application/json
+
+{
+  "userId": {{userId}},
+  "attemptNumber": "{{attemptNumber}}",
+  "paymentKey": "PK-OPEN-RUSH-MANUAL-{{reservationId}}"
+}
+
+### 6A. 선점 예약 취소
+# 결제 없이 HELD 예약을 취소하려면 5번 대신 실행합니다.
+POST {{baseUrl}}/reservations/{{reservationId}}/cancel-hold
+Content-Type: application/json
+
+{
+  "userId": {{userId}}
+}
+
+### 6B. 확정 예약 취소 및 전액 환불
+# 결제가 끝난 CONFIRMED 예약에 실행합니다.
+POST {{baseUrl}}/reservations/{{reservationId}}/cancel
+Content-Type: application/json
+
+{
+  "userId": {{userId}},
+  "cancelReason": "사용자 요청"
+}
