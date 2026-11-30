@@ -1,0 +1,130 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:18
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POSTGRES_DB
+              value: open_rush_benchmark
+            - name: POSTGRES_USER
+              value: benchmark
+            - name: POSTGRES_PASSWORD
+              value: benchmark
+          ports:
+            - containerPort: 5432
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          readinessProbe:
+            tcpSocket:
+              port: 5432
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: open-rush
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: open-rush
+  template:
+    metadata:
+      labels:
+        app: open-rush
+    spec:
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:18
+          command: ["sh", "-c", "until pg_isready -h postgres -U benchmark -d open_rush_benchmark; do sleep 1; done"]
+      containers:
+        - name: open-rush
+          image: open-rush:kind-hold
+          imagePullPolicy: Never
+          env:
+            - name: JAVA_TOOL_OPTIONS
+              value: "-Xms512m -Xmx512m"
+            - name: SPRING_PROFILES_ACTIVE
+              value: benchmark
+            - name: SERVER_ADDRESS
+              value: 0.0.0.0
+            - name: SPRING_DATASOURCE_URL
+              value: jdbc:postgresql://postgres:5432/open_rush_benchmark
+            - name: SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE
+              value: "8"
+            - name: SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE
+              value: "8"
+            - name: QUEUE_ENABLED
+              value: "false"
+            - name: RESERVATION_APPROVAL_RECOVERY_ENABLED
+              value: "false"
+            - name: RESERVATION_REFUND_ENABLED
+              value: "false"
+          ports:
+            - containerPort: 18080
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          startupProbe:
+            httpGet:
+              path: /actuator/health
+              port: 18080
+            periodSeconds: 2
+            failureThreshold: 45
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 18080
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: open-rush
+spec:
+  type: NodePort
+  selector:
+    app: open-rush
+  ports:
+    - port: 18080
+      targetPort: 18080
+      nodePort: 30080

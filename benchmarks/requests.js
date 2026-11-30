@@ -1,7 +1,9 @@
 import http from 'k6/http';
 
+export const baseUrl = __ENV.BASE_URL || 'http://localhost:18080';
+
 export function post(path, body, { headers = {}, timeout = '15s' } = {}) {
-  return http.post(`http://localhost:18080${path}`, body === undefined ? null : JSON.stringify(body), {
+  return http.post(`${baseUrl}${path}`, body === undefined ? null : JSON.stringify(body), {
     headers: { 'Content-Type': 'application/json', ...headers },
     timeout,
   });

@@ -2,7 +2,7 @@ import {sleep} from 'k6';
 import execution from 'k6/execution';
 import http from 'k6/http';
 import {Counter, Trend} from 'k6/metrics';
-import {positiveInteger, post} from './requests.js';
+import {baseUrl, positiveInteger, post} from './requests.js';
 import {reservation} from './scenarios.js';
 
 const scenario = __ENV.CASE || 'queue-baseline';
@@ -97,7 +97,7 @@ function admission(userId, startedAt) {
     }
     while (response.json('status') === 'WAITING' && Date.now() - startedAt < 120_000) {
         sleep(0.25);
-        response = http.get(`http://localhost:18080/reservation-queue/${ticketId}`, {timeout: '2s'});
+        response = http.get(`${baseUrl}/reservation-queue/${ticketId}`, {timeout: '2s'});
         if (response.status === 404 && response.json('code') === 'QUEUE_TICKET_NOT_FOUND') {
             queueRejections.add(1);
             return null;
@@ -120,7 +120,7 @@ function classifyFailure(response, failures) {
 }
 
 export function probe() {
-    const response = http.get('http://localhost:18080/actuator/health', {timeout: '1s'});
+    const response = http.get(`${baseUrl}/actuator/health`, {timeout: '1s'});
     healthChecks.add(1);
     healthFailures.add(response.status === 200 ? 0 : 1);
     sleep(0.25);
