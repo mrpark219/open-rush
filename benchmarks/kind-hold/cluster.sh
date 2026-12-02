@@ -12,11 +12,9 @@ kubectl_cmd=(kubectl --kubeconfig "$kubeconfig" --context "$context_name")
 case "${1:-}" in
   up)
     mkdir -p "$state_dir"
-    "$repo_dir/gradlew" -p "$repo_dir" bootJar
+    "$repo_dir/docker/build-app-image.sh" open-rush:kind-hold
     image_dir="$(mktemp -d "$state_dir/image.XXXXXXXX")"
-    trap 'rm -f "$image_dir/app.jar" "$image_dir/images.tar"; rmdir "$image_dir"' EXIT
-    cp "$repo_dir/build/libs/open-rush-0.0.1-SNAPSHOT.jar" "$image_dir/app.jar"
-    docker build --provenance=false -t open-rush:kind-hold -f "$benchmark_dir/Dockerfile" "$image_dir"
+    trap 'rm -f "$image_dir/images.tar"; rmdir "$image_dir"' EXIT
 
     if [[ ! -f "$kubeconfig" ]]; then
       image_option=()

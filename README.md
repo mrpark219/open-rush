@@ -54,6 +54,28 @@ docker compose up -d --wait
 
 애플리케이션 시작 시 Flyway가 스키마를 적용하고 Hibernate가 엔티티 매핑을 검증합니다.
 
+### 로컬 Kubernetes에서 전체 예매 흐름 실행
+
+JDK 25, Docker, kind, kubectl이 필요합니다. 프로젝트 루트에서 다음 명령으로 앱, PostgreSQL, Redis, Demo PG를 실행합니다.
+
+```sh
+deploy/kind/cluster.sh up
+```
+
+앱은 `http://127.0.0.1:18082`에서 접근할 수 있습니다. 대기열이 활성화되며, 수동 실습을 위해 입장 허가를 60초로 설정합니다. 나머지 서비스는 클러스터 안에서 연결됩니다. 시작 스크립트는 Flyway 적용이 끝난 뒤 테스트용 회차와 좌석을 준비하고 ID와 상태를 출력합니다.
+
+1. [reservation.http](http/reservation.http)의 `baseUrl`을 `http://127.0.0.1:18082`로 변경합니다. 출력된 회차와 `AVAILABLE` 좌석의 ID를 각각 `performanceId`, `seatId`에 넣습니다.
+2. 1~3번에서 대기표 발급, 입장 확인, 좌석 선점을 실행합니다. `201 HELD`를 확인합니다.
+3. 5번으로 결제를 승인하고 4번에서 `CONFIRMED`를 조회합니다. 6B로 확정 예약을 취소하면 Demo PG가 정상인 경우 `CANCELLED`와 `REFUNDED`를 확인할 수 있습니다. 선점만 취소하려면 결제 전에 6A를 실행합니다.
+
+Pod를 다시 띄워도 전용 볼륨에 데이터가 유지됩니다. 아래 명령은 로컬 개발 클러스터와 그 안의 데이터를 함께 삭제합니다.
+
+```sh
+deploy/kind/cluster.sh down
+```
+
+좌석 선점 부하 측정은 별도의 클러스터에서 실행합니다. [벤치마크 실행 안내](benchmarks/README.md)
+
 ## Redis 대기열
 
 대기열은 기존처럼 `queue.enabled=true`일 때 활성화합니다. Redis 기본 주소는 `localhost:6379`이며 `SPRING_DATA_REDIS_HOST`, `SPRING_DATA_REDIS_PORT`로 변경할 수 있습니다. 같은 Redis와 `queue.key-prefix`를 사용하는 서버는 대기표, 입장 속도, 동시 점유 한도를 공유합니다. 같은 대기열에 참여하는 서버의 `queue.*` 정책 설정도 동일하게 맞춰야 합니다.
