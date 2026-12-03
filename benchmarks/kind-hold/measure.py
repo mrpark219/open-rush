@@ -68,9 +68,10 @@ def metrics_sample(stop, path):
             stop.wait(2)
 
 
-def run_round(output, label, rate, seconds, *, observe=True, smoke=False):
+def run_round(output, label, rate, seconds, *, observe=True, smoke=False, idle_check=wait_for_idle,
+              start_observation=None, stop_observation=None):
     requests = rate * seconds
-    wait_for_idle()
+    idle_check()
     postgres("-v", f"requests={requests}", script=(ROOT / "benchmarks/seed.sql").read_text())
     summary_path = output / f"{label}.json"
     samples_path = output / f"{label}-metrics.jsonl"
@@ -81,12 +82,14 @@ def run_round(output, label, rate, seconds, *, observe=True, smoke=False):
         "-e", f"ARRIVAL_SECONDS={seconds}", "-e", f"HOLD_TIMEOUT_MS={5000 if smoke else 1000}",
         "-e", f"SUMMARY={summary_path}", str(ROOT / "benchmarks/queue.js"),
     ]
-    deployments = ("open-rush", "postgres") if observe else ()
+    deployments = ("open-rush", "postgres") if observe else ("postgres",) if start_observation else ()
     before = {deployment: cpu_counters(deployment) for deployment in deployments}
     stop_sampling = Event()
     sampler = Thread(target=metrics_sample, args=(stop_sampling, samples_path)) if observe else None
     if sampler:
         sampler.start()
+    if start_observation:
+        start_observation()
     try:
         with results_path.open("w") as log:
             elapsed_start = monotonic()
@@ -96,6 +99,8 @@ def run_round(output, label, rate, seconds, *, observe=True, smoke=False):
         if sampler:
             stop_sampling.set()
             sampler.join()
+        if stop_observation:
+            stop_observation()
 
     if not summary_path.exists():
         raise RuntimeError(f"k6 did not write a report: {results_path}")
@@ -109,7 +114,7 @@ def run_round(output, label, rate, seconds, *, observe=True, smoke=False):
     dropped = count("dropped_iterations")
     latency = metrics.get("queue_hold_ms", {}).get("values", {})
     if started != successful:
-        wait_for_idle()
+        idle_check()
     stored = int(postgres("-c", "SELECT count(*) FROM reservations"))
     verification = postgres("-v", "scenario=queue-baseline", "-v", f"requests={requests}",
                             script=(ROOT / "benchmarks/verify.sql").read_text())

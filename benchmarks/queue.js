@@ -1,7 +1,7 @@
 import {sleep} from 'k6';
 import execution from 'k6/execution';
 import http from 'k6/http';
-import {Counter, Trend} from 'k6/metrics';
+import {Counter, Gauge, Trend} from 'k6/metrics';
 import {baseUrl, positiveInteger, post} from './requests.js';
 import {reservation} from './scenarios.js';
 
@@ -25,6 +25,7 @@ const unexpected = new Counter('queue_unexpected_responses');
 const waitTime = new Trend('queue_wait_ms', true);
 const holdTime = new Trend('queue_hold_ms', true);
 const totalTime = new Trend('queue_total_ms', true);
+const arrivalStartedAt = new Gauge('queue_arrival_started_at_ms');
 
 export const options = {
     scenarios: {
@@ -58,6 +59,7 @@ export function setup() {
 
 export default function () {
     const userId = execution.scenario.iterationInTest + 1;
+    if (userId === 1) arrivalStartedAt.add(execution.scenario.startTime);
     // k6 can start an extra iteration at the duration boundary.
     if (userId > requests) return;
     const startedAt = Date.now();

@@ -22,7 +22,7 @@ case "${1:-}" in
         image_option=(--image "$KIND_NODE_IMAGE")
       fi
       kind create cluster --name "$cluster_name" --config "$benchmark_dir/cluster.yaml" \
-        --kubeconfig "$kubeconfig" --wait 90s "${image_option[@]}"
+        --kubeconfig "$kubeconfig" --wait 90s ${image_option[@]+"${image_option[@]}"}
     fi
     architecture="$(docker version --format '{{.Server.Arch}}')"
     docker image inspect postgres:18 >/dev/null 2>&1 || docker pull postgres:18
@@ -41,8 +41,29 @@ case "${1:-}" in
     kind delete cluster --name "$cluster_name" --kubeconfig "$kubeconfig"
     rm -f "$kubeconfig"
     ;;
+  hpa)
+    "${kubectl_cmd[@]}" set resources deployment/postgres --containers=postgres --requests=cpu=300m
+    "${kubectl_cmd[@]}" set resources deployment/open-rush --containers=open-rush --requests=cpu=300m
+    "${kubectl_cmd[@]}" rollout status deployment/postgres --timeout=120s
+    "${kubectl_cmd[@]}" rollout status deployment/open-rush --timeout=120s
+    metrics_version=v0.8.1
+    metrics_image="registry.k8s.io/metrics-server/metrics-server:$metrics_version"
+    image_dir="$(mktemp -d "$state_dir/metrics.XXXXXXXX")"
+    trap 'rm -f "$image_dir/images.tar"; rmdir "$image_dir"' EXIT
+    architecture="$(docker version --format '{{.Server.Arch}}')"
+    docker image inspect "$metrics_image" >/dev/null 2>&1 || docker pull "$metrics_image"
+    docker image save --platform "linux/$architecture" --output "$image_dir/images.tar" "$metrics_image"
+    kind load image-archive --name "$cluster_name" "$image_dir/images.tar"
+    curl -fsSL --max-time 30 \
+      "https://github.com/kubernetes-sigs/metrics-server/releases/download/$metrics_version/components.yaml" |
+      sed '/--kubelet-use-node-status-port/a\
+        - --kubelet-insecure-tls
+' | "${kubectl_cmd[@]}" apply -f -
+    "${kubectl_cmd[@]}" -n kube-system rollout status deployment/metrics-server --timeout=120s
+    "${kubectl_cmd[@]}" wait apiservice/v1beta1.metrics.k8s.io --for=condition=Available --timeout=60s
+    ;;
   *)
-    echo "Usage: $0 up|down" >&2
+    echo "Usage: $0 up|hpa|down" >&2
     exit 2
     ;;
 esac
