@@ -65,13 +65,14 @@ def wait_until(action, description, timeout=30):
 
 
 class Applications:
-    def __init__(self, output, count, *, fault=False, max_in_flight=32):
+    def __init__(self, output, count, *, fault=False, max_in_flight=32, registration_capacity=None):
         self.processes = []
         self.logs = []
         self.ports = [18101 + index for index in range(count)]
         self.prefix = f"queue:{{load-{output.parent.name}-{output.name}}}"
         output.mkdir(parents=True, exist_ok=True)
         java = str(Path(os.environ["JAVA_HOME"]) / "bin/java") if "JAVA_HOME" in os.environ else "java"
+        registration_only = registration_capacity is not None
         for index, port in enumerate(self.ports):
             log = (output / f"app-{index + 1}.log").open("w")
             self.logs.append(log)
@@ -83,13 +84,16 @@ class Applications:
                          "--spring.data.redis.url=redis://127.0.0.1:56379",
                          "--reservation.expiration.enabled=false",
                          "--queue.enabled=true", f"--queue.key-prefix={self.prefix}",
-                         f"--queue.admissions-per-second={20 if fault else 10000}",
+                         f"--queue.admissions-per-second={20 if fault or registration_only else 10000}",
                          f"--queue.max-in-flight={1 if fault else max_in_flight}",
-                         "--queue.capacity=10000", "--queue.permit-ttl-ms=60000",
+                         f"--queue.capacity={registration_capacity if registration_only else 10000}",
+                         f"--queue.permit-ttl-ms={10000 if registration_only else 60000}",
                          f"--queue.processing-ttl-ms={5000 if fault else 30000}",
                          f"--spring.datasource.hikari.maximum-pool-size={16 // count}",
                          f"--spring.datasource.hikari.minimum-idle={16 // count}",
                          f"--spring.datasource.hikari.data-source-properties.ApplicationName=queue-load-node-{index + 1}"]
+            if registration_only:
+                arguments.append("--queue.wait-ttl-ms=5000")
             self.processes.append(subprocess.Popen(arguments, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT))
         try:
             for port in self.ports:
@@ -101,6 +105,9 @@ class Applications:
 
     def reset(self, requests):
         database(script="seed.sql", requests=requests)
+        self.reset_queue()
+
+    def reset_queue(self):
         redis("DEL", *[f"{self.prefix}:{suffix}" for suffix in KEY_SUFFIXES])
 
     def close(self):
@@ -277,22 +284,67 @@ def run_fault(output):
         (output / "fault.json").write_text(json.dumps(events, indent=2))
 
 
+def run_registration(applications, output, rate, duration, label, virtual_users):
+    applications.reset_queue()
+    summary = output / f"{label}.json"
+    with (output / f"{label}.log").open("w") as log:
+        command(["k6", "run", "--quiet",
+                 "-e", f"BASE_URL=http://127.0.0.1:{applications.ports[0]}",
+                 "-e", f"RATE={rate}", "-e", f"DURATION_SECONDS={duration}",
+                 "-e", f"VUS={min(virtual_users, rate * duration)}", "-e", f"SUMMARY={summary}",
+                 str(ROOT / "benchmarks/queue-registration.js")], stdout=log, stderr=subprocess.STDOUT,
+                timeout=duration + 45)
+    metrics = json.loads(summary.read_text())["metrics"]
+
+    def count(metric):
+        return metrics.get(metric, {}).get("values", {}).get("count", 0)
+
+    started = count("registration_arrivals")
+    accepted = count("registration_accepted")
+    full = count("registration_full")
+    failed = count("registration_failed")
+    dropped = count("dropped_iterations")
+    created = int(redis("GET", f"{applications.prefix}:sequence") or 0)
+    if accepted + full + failed != started or not accepted <= created <= accepted + failed:
+        raise RuntimeError(f"HTTP and Redis ticket counts disagree for {label}")
+    latency = metrics.get("registration_accepted_ms", {}).get("values", {})
+    result = {
+        "label": label, "targetRps": rate, "seconds": duration, "started": started, "accepted": accepted,
+        "queueFull": full, "failed": failed, "dropped": dropped, "redisTicketsCreated": created,
+        "acceptedPerSecond": accepted / duration, "acceptedP95Ms": latency.get("p(95)"),
+        "acceptedP99Ms": latency.get("p(99)"),
+    }
+    result["passed"] = (started == rate * duration and dropped == 0 and full == 0
+                        and failed <= started * 0.001 and latency.get("p(95)", float("inf")) < 100)
+    print(json.dumps(result), flush=True)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--instances", default="1,2,4")
-    parser.add_argument("--rates", default="100,300,600")
+    parser.add_argument("--rates")
     parser.add_argument("--duration", type=int, default=30)
     parser.add_argument("--vus", type=int, default=2000)
     parser.add_argument("--max-in-flight", type=int, default=32)
     parser.add_argument("--warmup-duration", type=int, default=30)
     parser.add_argument("--fault-only", action="store_true")
     parser.add_argument("--skip-fault", action="store_true")
+    parser.add_argument("--registration-only", action="store_true", help="run only POST /reservation-queue on one app")
+    parser.add_argument("--registration-capacity", type=int, default=10000, help="queue capacity for registration-only runs")
+    parser.add_argument("--repeats", type=int, default=1, help="repetitions per rate in registration-only runs")
     options = parser.parse_args()
     instances = [int(value) for value in options.instances.split(",")]
+    default_rates = "500,1000,1500,2000,2500,3000" if options.registration_only else "100,300,600"
+    options.rates = options.rates or default_rates
     rates = [int(value) for value in options.rates.split(",")]
     if (any(value not in (1, 2, 4) for value in instances) or min(rates) <= 0 or options.duration <= 0
-            or options.vus <= 0 or options.warmup_duration <= 0 or not 1 <= options.max_in_flight <= 10000):
+            or options.vus <= 0 or options.warmup_duration <= 0 or options.repeats <= 0
+            or options.registration_capacity <= 0
+            or not 1 <= options.max_in_flight <= 10000):
         parser.error("instances must be 1,2,4; rates and duration must be positive")
+    if options.registration_only and options.fault_only:
+        parser.error("--registration-only and --fault-only are mutually exclusive")
     for port in (18101, 18102, 18103, 18104):
         try:
             request(port, "/actuator/health")
@@ -301,23 +353,39 @@ def main():
         raise RuntimeError(f"Port {port} is already in use")
 
     stamp = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).strftime("%Y%m%d-%H%M%S")
-    output = ROOT / "build/benchmark" / f"distributed-{stamp}"
+    experiment = "queue-registration" if options.registration_only else "distributed"
+    output = ROOT / "build/benchmark" / f"{experiment}-{stamp}"
     output.mkdir(parents=True)
     environment = {
         "commit": command(["git", "rev-parse", "HEAD"], capture_output=True).stdout.strip(),
         "docker": command(["docker", "info", "--format", "{{.NCPU}} CPUs / {{.MemTotal}} bytes"], capture_output=True).stdout.strip(),
         "k6": command(["k6", "version"], capture_output=True).stdout.strip(),
         "java": command(["java", "-version"], capture_output=True).stderr.strip(),
-        "options": vars(options), "databaseConnectionsTotal": 16, "admissionRate": 10000,
+        "options": vars(options), "databaseConnectionsTotal": 16,
+        "admissionRate": 20 if options.registration_only else 10000,
         "maxInFlight": options.max_in_flight,
     }
+    if options.registration_only:
+        environment.update(instances=1, queueCapacity=options.registration_capacity, waitTtlMs=5000, permitTtlMs=10000)
     (output / "environment.json").write_text(json.dumps(environment, indent=2))
     initial_services = command(COMPOSE + ["ps", "--status", "running", "--services"], capture_output=True).stdout.split()
     reports = []
     try:
         command(COMPOSE + ["up", "-d", "--wait"])
         command([str(ROOT / "gradlew"), "bootJar"])
-        if not options.fault_only:
+        if options.registration_only:
+            applications = Applications(output / "registration", 1, max_in_flight=options.max_in_flight,
+                                        registration_capacity=options.registration_capacity)
+            try:
+                run_registration(applications, output, 100, options.warmup_duration, "warmup", options.vus)
+                for rate in rates:
+                    for repeat in range(1, options.repeats + 1):
+                        reports.append(run_registration(applications, output, rate, options.duration,
+                                                        f"rate-{rate}-{repeat}", options.vus))
+            finally:
+                applications.close()
+                applications.reset_queue()
+        elif not options.fault_only:
             for count in instances:
                 topology_output = output / f"instances-{count}"
                 applications = Applications(topology_output, count, max_in_flight=options.max_in_flight)
@@ -327,7 +395,7 @@ def main():
                         reports.append(run_load(applications, topology_output, rate, options.duration, f"rate-{rate}", options.vus))
                 finally:
                     applications.close()
-        if not options.skip_fault:
+        if not options.skip_fault and not options.registration_only:
             run_fault(output / "redis-fault")
     finally:
         (output / "results.json").write_text(json.dumps(reports, indent=2))
