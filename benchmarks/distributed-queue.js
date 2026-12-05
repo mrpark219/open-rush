@@ -14,6 +14,14 @@ const started = new Counter('journeys_started');
 const totalDuration = new Trend('journey_duration', true);
 const reservationDuration = new Trend('reservation_duration', true);
 const pollingRequests = new Counter('polling_requests');
+const waitDeadlineMs = Number(__ENV.WAIT_DEADLINE_MS || 0);
+const withinDeadline = new Counter('admitted_within_deadline');
+const waitExpired = new Counter('wait_expired');
+const deadlineMissed = new Counter('wait_deadline_missed');
+const queueFull = new Counter('queue_full');
+const queueErrors = new Counter('queue_errors');
+const holdErrors = new Counter('hold_errors');
+const admissionDuration = new Trend('admission_duration', true);
 
 export const options = {
     scenarios: {
@@ -32,7 +40,7 @@ export const options = {
         dropped_iterations: ['count==0'],
         journey_failed: ['rate<=0.001'],
         reservation_duration: ['p(95)<500'],
-        journey_duration: ['p(95)<1000'],
+        ...(!waitDeadlineMs ? {journey_duration: ['p(95)<1000']} : {}),
     },
 };
 
@@ -52,26 +60,41 @@ export default function () {
     let response = http.post(`${registrationUrl}/reservation-queue`, JSON.stringify({userId}),
         {...parameters, tags: {name: 'queue_join'}});
     if (response.status !== 200) {
+        if (response.status === 429 && response.json('code') === 'QUEUE_FULL') {
+            queueFull.add(1);
+        } else {
+            queueErrors.add(1);
+        }
         failures.add(true);
         return;
     }
 
     const ticketId = response.json('ticketId');
-    while (response.json('status') === 'WAITING' && Date.now() - startedAt < 30000) {
-        sleep(0.1);
+    const deadline = startedAt + (waitDeadlineMs || 30000);
+    while (response.json('status') === 'WAITING' && Date.now() < deadline) {
+        sleep(Math.min(100, Math.max(0, deadline - Date.now())) / 1000);
         pollingRequests.add(1);
         response = http.get(`${reservationUrl}/reservation-queue/${ticketId}`,
             {timeout: '2s', tags: {name: 'queue_status'}});
         if (response.status !== 200) {
+            if (response.status === 404 && response.json('code') === 'QUEUE_TICKET_NOT_FOUND') {
+                waitExpired.add(1);
+            } else {
+                queueErrors.add(1);
+            }
             failures.add(true);
             return;
         }
     }
 
-    if (response.json('status') !== 'ADMITTED') {
+    const admissionMs = Date.now() - startedAt;
+    if (response.json('status') !== 'ADMITTED' || (waitDeadlineMs && admissionMs > waitDeadlineMs)) {
+        deadlineMissed.add(1);
         failures.add(true);
         return;
     }
+    withinDeadline.add(1);
+    admissionDuration.add(admissionMs);
 
     const reservation = {userId, performanceId: userId % 2 === 1 ? 1 : 2, seatIds: [userId]};
     response = http.post(`${reservationUrl}/reservations`, JSON.stringify(reservation), {
@@ -87,6 +110,8 @@ export default function () {
             completedDuringArrival.add(1);
         }
         totalDuration.add(Date.now() - startedAt);
+    } else {
+        holdErrors.add(1);
     }
 }
 
@@ -100,6 +125,9 @@ export function handleSummary(data) {
         completedAfterArrival: count('reservations_completed') - count('reservations_completed_during_arrival'),
         failureRate: data.metrics.journey_failed?.values.rate || 0,
         dropped: count('dropped_iterations'), pollingRequests: count('polling_requests'),
+        admittedWithinDeadline: count('admitted_within_deadline'), admissionP95: percentile('admission_duration'),
+        waitExpired: count('wait_expired'), deadlineMissed: count('wait_deadline_missed'),
+        queueFull: count('queue_full'), queueErrors: count('queue_errors'), holdErrors: count('hold_errors'),
         reservationP95: percentile('reservation_duration'), journeyP95: percentile('journey_duration'),
         ...data,
     };

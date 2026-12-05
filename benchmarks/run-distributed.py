@@ -65,7 +65,8 @@ def wait_until(action, description, timeout=30):
 
 
 class Applications:
-    def __init__(self, output, count, *, fault=False, max_in_flight=32, registration_capacity=None):
+    def __init__(self, output, count, *, fault=False, max_in_flight=32, registration_capacity=None,
+                 wait_deadline_ms=0, admission_rate=10000):
         self.processes = []
         self.logs = []
         self.ports = [18101 + index for index in range(count)]
@@ -84,16 +85,19 @@ class Applications:
                          "--spring.data.redis.url=redis://127.0.0.1:56379",
                          "--reservation.expiration.enabled=false",
                          "--queue.enabled=true", f"--queue.key-prefix={self.prefix}",
-                         f"--queue.admissions-per-second={20 if fault or registration_only else 10000}",
+                         f"--queue.admissions-per-second={20 if fault or registration_only else admission_rate}",
                          f"--queue.max-in-flight={1 if fault else max_in_flight}",
                          f"--queue.capacity={registration_capacity if registration_only else 10000}",
-                         f"--queue.permit-ttl-ms={10000 if registration_only else 60000}",
+                         f"--queue.permit-ttl-ms={10000 if registration_only or wait_deadline_ms else 60000}",
                          f"--queue.processing-ttl-ms={5000 if fault else 30000}",
                          f"--spring.datasource.hikari.maximum-pool-size={16 // count}",
                          f"--spring.datasource.hikari.minimum-idle={16 // count}",
                          f"--spring.datasource.hikari.data-source-properties.ApplicationName=queue-load-node-{index + 1}"]
             if registration_only:
                 arguments.append("--queue.wait-ttl-ms=5000")
+            if wait_deadline_ms:
+                arguments += [f"--queue.wait-ttl-ms={wait_deadline_ms}",
+                              "--reservation.approval-recovery.enabled=false", "--reservation.refund.enabled=false"]
             self.processes.append(subprocess.Popen(arguments, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT))
         try:
             for port in self.ports:
@@ -124,7 +128,7 @@ class Applications:
             log.close()
 
 
-def run_load(applications, output, rate, duration, label, virtual_users):
+def run_load(applications, output, rate, duration, label, virtual_users, *, wait_deadline_ms=0):
     applications.reset(rate * duration)
     snapshots = []
     stopped = threading.Event()
@@ -141,6 +145,8 @@ def run_load(applications, output, rate, duration, label, virtual_users):
                     except (OSError, TypeError, AttributeError):
                         values[metric] = None
                 snapshot["instances"].append(values)
+            if wait_deadline_ms:
+                snapshot["waitingTickets"] = int(redis("ZCARD", f"{applications.prefix}:waiting"))
             snapshots.append(snapshot)
 
     thread = threading.Thread(target=monitor, daemon=True)
@@ -149,6 +155,7 @@ def run_load(applications, output, rate, duration, label, virtual_users):
     arguments = ["k6", "run", "--quiet", "-e",
                  "BASE_URLS=" + ",".join(f"http://127.0.0.1:{port}" for port in applications.ports),
                  "-e", f"RATE={rate}", "-e", f"DURATION_SECONDS={duration}",
+                 "-e", f"WAIT_DEADLINE_MS={wait_deadline_ms}",
                  "-e", f"VUS={virtual_users}", "-e", f"SUMMARY={summary}",
                  str(ROOT / "benchmarks/distributed-queue.js")]
     try:
@@ -172,6 +179,17 @@ def run_load(applications, output, rate, duration, label, virtual_users):
                           for state in ("waiting", "admitted", "processing")},
                    }, "poolSamples": snapshots})
     report["clientAndDatabaseMatch"] = persisted == report["completed"]
+    if wait_deadline_ms:
+        admitted = report["admittedWithinDeadline"]
+        not_admitted = sum(report[key] for key in ("waitExpired", "deadlineMissed", "queueFull", "queueErrors"))
+        if admitted + not_admitted != report["started"] or admitted != report["completed"] + report["holdErrors"]:
+            raise RuntimeError(f"Journey counts disagree for {label}")
+        report["maxWaitingTickets"] = max((sample["waitingTickets"] for sample in snapshots), default=None)
+        report["passed"] = (result.returncode == 0 and report["started"] == rate * duration
+                            and report["clientAndDatabaseMatch"])
+        print(json.dumps({key: report[key] for key in (
+            "admittedWithinDeadline", "admissionP95", "waitExpired", "deadlineMissed", "queueFull",
+            "queueErrors", "holdErrors", "pollingRequests", "maxWaitingTickets", "passed")}), flush=True)
     summary.write_text(json.dumps(report, indent=2))
     print(json.dumps({key: report[key] for key in (
         "instances", "targetRate", "started", "completed", "failureRate", "dropped",
@@ -332,7 +350,9 @@ def main():
     parser.add_argument("--skip-fault", action="store_true")
     parser.add_argument("--registration-only", action="store_true", help="run only POST /reservation-queue on one app")
     parser.add_argument("--registration-capacity", type=int, default=10000, help="queue capacity for registration-only runs")
-    parser.add_argument("--repeats", type=int, default=1, help="repetitions per rate in registration-only runs")
+    parser.add_argument("--repeats", type=int, default=1, help="repetitions per rate")
+    parser.add_argument("--wait-deadline-ms", type=int, default=0, help="Redis wait TTL and client admission deadline")
+    parser.add_argument("--admissions-per-second", type=int, default=10000)
     options = parser.parse_args()
     instances = [int(value) for value in options.instances.split(",")]
     default_rates = "500,1000,1500,2000,2500,3000" if options.registration_only else "100,300,600"
@@ -340,11 +360,13 @@ def main():
     rates = [int(value) for value in options.rates.split(",")]
     if (any(value not in (1, 2, 4) for value in instances) or min(rates) <= 0 or options.duration <= 0
             or options.vus <= 0 or options.warmup_duration <= 0 or options.repeats <= 0
-            or options.registration_capacity <= 0
+            or options.registration_capacity <= 0 or options.wait_deadline_ms < 0 or options.admissions_per_second <= 0
             or not 1 <= options.max_in_flight <= 10000):
         parser.error("instances must be 1,2,4; rates and duration must be positive")
     if options.registration_only and options.fault_only:
         parser.error("--registration-only and --fault-only are mutually exclusive")
+    if options.wait_deadline_ms and (options.registration_only or options.fault_only):
+        parser.error("--wait-deadline-ms applies to reservation journeys")
     for port in (18101, 18102, 18103, 18104):
         try:
             request(port, "/actuator/health")
@@ -354,6 +376,8 @@ def main():
 
     stamp = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).strftime("%Y%m%d-%H%M%S")
     experiment = "queue-registration" if options.registration_only else "distributed"
+    if options.wait_deadline_ms:
+        experiment = "queue-deadline"
     output = ROOT / "build/benchmark" / f"{experiment}-{stamp}"
     output.mkdir(parents=True)
     environment = {
@@ -362,7 +386,7 @@ def main():
         "k6": command(["k6", "version"], capture_output=True).stdout.strip(),
         "java": command(["java", "-version"], capture_output=True).stderr.strip(),
         "options": vars(options), "databaseConnectionsTotal": 16,
-        "admissionRate": 20 if options.registration_only else 10000,
+        "admissionRate": 20 if options.registration_only else options.admissions_per_second,
         "maxInFlight": options.max_in_flight,
     }
     if options.registration_only:
@@ -388,13 +412,21 @@ def main():
         elif not options.fault_only:
             for count in instances:
                 topology_output = output / f"instances-{count}"
-                applications = Applications(topology_output, count, max_in_flight=options.max_in_flight)
+                applications = Applications(topology_output, count, max_in_flight=options.max_in_flight,
+                                            wait_deadline_ms=options.wait_deadline_ms,
+                                            admission_rate=options.admissions_per_second)
                 try:
-                    run_load(applications, topology_output, 100 * count, options.warmup_duration, "warmup", options.vus)
+                    run_load(applications, topology_output, 100 * count, options.warmup_duration, "warmup", options.vus,
+                             wait_deadline_ms=options.wait_deadline_ms)
                     for rate in rates:
-                        reports.append(run_load(applications, topology_output, rate, options.duration, f"rate-{rate}", options.vus))
+                        for repeat in range(1, options.repeats + 1):
+                            label = f"rate-{rate}-{repeat}" if options.repeats > 1 else f"rate-{rate}"
+                            reports.append(run_load(applications, topology_output, rate, options.duration, label,
+                                                    options.vus, wait_deadline_ms=options.wait_deadline_ms))
                 finally:
                     applications.close()
+                    if options.wait_deadline_ms:
+                        applications.reset_queue()
         if not options.skip_fault and not options.registration_only:
             run_fault(output / "redis-fault")
     finally:
